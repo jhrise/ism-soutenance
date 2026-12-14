@@ -2,7 +2,7 @@
 import io
 
 import pandas as pd
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import PlainTextResponse
 
 from api.schemas import ProfilAssure, ScoreAssure
@@ -27,7 +27,19 @@ def scorer(profil: ProfilAssure):
 async def scorer_fichier(fichier: UploadFile = File(...)):
     """Scorer un lot d'assurés fournis en CSV ; renvoie le CSV enrichi des scores."""
     contenu = await fichier.read()
-    df = pd.read_csv(io.BytesIO(contenu))
-    out = store.scorer_fichier(df)
+    df = None
+    for encodage in ("utf-8-sig", "cp1252"):
+        try:
+            df = pd.read_csv(io.BytesIO(contenu), sep=None, engine="python", dtype=str, encoding=encodage)
+            break
+        except UnicodeDecodeError:
+            continue
+        except Exception:
+            raise HTTPException(status_code=400, detail="Fichier CSV illisible.")
+    if df is None:
+        raise HTTPException(status_code=400, detail="Encodage du fichier CSV non reconnu.")
+    if df.empty:
+        raise HTTPException(status_code=400, detail="Le fichier CSV ne contient aucune ligne.")
+    out = store.scorer_fichier(df.where(df.notna(), None))
     return PlainTextResponse(out.to_csv(index=False), media_type="text/csv",
                              headers={"Content-Disposition": "attachment; filename=assures_scores.csv"})

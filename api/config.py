@@ -1,9 +1,10 @@
 """Chemins et constantes partagés par l'API."""
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODELES = ROOT / "modeles"
-DATA = ROOT / "data"
+MODELES = Path(os.environ.get("CNPS_MODELES_DIR", ROOT / "modeles"))
+DATA = Path(os.environ.get("CNPS_DATA_DIR", ROOT / "data"))
 
 SEUIL_MICRO_DEFAUT = 0.56
 

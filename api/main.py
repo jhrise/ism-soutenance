@@ -8,8 +8,13 @@ import os
 import glob
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+import logging
+import time
+import uuid
+
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 # Prophet n'est pas utilisé ici, mais certains modèles statsmodels chargent des
 # dépendances cmdstan : on sécurise le PATH de tbb.dll comme dans le notebook 2.
@@ -39,11 +44,34 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+journal = logging.getLogger("cnps.api")
+
+
+@app.middleware("http")
+async def tracer_requete(request: Request, call_next):
+    """Identifiant de requête et durée de traitement, renvoyés en en-têtes pour le suivi côté interface."""
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    request.state.request_id = request_id
+    debut = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        journal.exception("Erreur non gérée (request_id=%s)", request_id)
+        response = JSONResponse(
+            status_code=500,
+            content={"detail": "Erreur interne du serveur.", "request_id": request_id},
+        )
+    response.headers["X-Request-ID"] = request_id
+    response.headers["X-Process-Time-Ms"] = f"{(time.perf_counter() - debut) * 1000:.0f}"
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:4200", "http://127.0.0.1:4200"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Process-Time-Ms"],
 )
 
 app.include_router(macro.router)
@@ -54,4 +82,5 @@ app.include_router(micro.router)
 
 @app.get("/api/sante", tags=["meta"])
 def sante():
-    return {"statut": "ok"}
+    """`statut` reste "ok" ; `donnees` décrit ce que l'API a pu charger (modèles, données)."""
+    return {"statut": "ok", "version": app.version, "donnees": store.etat()}

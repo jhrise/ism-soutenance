@@ -24,6 +24,7 @@ class Store:
         self._micro = None           # dict {modele, seuil, colonnes}
         self._micro_modalites = None
         self._qualite = None
+        self._macro_source = None    # "donnees" (parquet) ou "modeles" (séries embarquées)
         self._charge = False
 
     # ------------------------------------------------------------------ chargement
@@ -44,7 +45,16 @@ class Store:
         return s
 
     def _charger_macro(self) -> None:
-        sin = pd.read_parquet(C.DATA / "sinistres_propre.parquet")
+        parquet = C.DATA / "sinistres_propre.parquet"
+        if parquet.exists():
+            self._charger_macro_depuis_parquet(parquet)
+            self._macro_source = "donnees"
+        else:
+            self._charger_macro_depuis_modeles()
+            self._macro_source = "modeles"
+
+    def _charger_macro_depuis_parquet(self, parquet) -> None:
+        sin = pd.read_parquet(parquet)
         sin = sin.dropna(subset=["ANNEE_ACCIDENT", "MOIS_ACCIDENT"]).copy()
         sin["date"] = pd.to_datetime(dict(year=sin["ANNEE_ACCIDENT"], month=sin["MOIS_ACCIDENT"], day=1))
 
@@ -63,6 +73,16 @@ class Store:
             self._series[cle] = serie_complete.reindex(index_ref).fillna(0)
             self._obs2026[cle] = serie_complete["2026-01":"2026-07"]
             self._macro[cle] = joblib.load(C.MODELES / meta["model"])
+
+    def _charger_macro_depuis_modeles(self) -> None:
+        """Sans Parquet : la série d'entraînement 2012-2025 est déjà dans chaque SARIMA."""
+        for cle, meta in C.SERIES.items():
+            modele = joblib.load(C.MODELES / meta["model"])
+            dates = pd.DatetimeIndex(modele.model.data.dates, freq="MS")
+            serie = pd.Series(np.asarray(modele.model.endog).ravel(), index=dates)
+            self._macro[cle] = modele
+            self._series[cle] = serie["2012-01":"2025-12"]
+            self._obs2026[cle] = pd.Series(dtype=float)
 
     def series_disponibles(self) -> list[dict]:
         return [{"cle": k, "libelle": v["label"]} for k, v in C.SERIES.items()]
@@ -98,10 +118,23 @@ class Store:
         }
 
     # ---------------------------------------------------------------------- méso
+    def _meso_vide(self) -> None:
+        self._meso_X = pd.DataFrame()
+        self._meso_scores = pd.DataFrame(columns=[
+            "ENTREPRISE_ID", "CLASSE_EFFECTIF", "CLASSE_MASSE_SALARIALE",
+            "STATUT_ENTREPRISE", "accidents_annee", "accidents_avant",
+            "deces_avant", "score_risque", "rang", "_ligne_X",
+        ])
+
     def _charger_meso(self) -> None:
         self._meso = joblib.load(C.MODELES / "meso_xgboost_entreprises.joblib")
-        ent = pd.read_parquet(C.DATA / "entreprises_propre.parquet")
-        sin = pd.read_parquet(C.DATA / "sinistres_propre.parquet").dropna(subset=["ANNEE_ACCIDENT"]).copy()
+        ent_path = C.DATA / "entreprises_propre.parquet"
+        sin_path = C.DATA / "sinistres_propre.parquet"
+        if not ent_path.exists() or not sin_path.exists():
+            self._meso_vide()
+            return
+        ent = pd.read_parquet(ent_path)
+        sin = pd.read_parquet(sin_path).dropna(subset=["ANNEE_ACCIDENT"]).copy()
         sin["deces"] = (sin["MORT_APRES_AT"] == "OUI").astype(int)
 
         par_an = (sin.groupby(["ENTREPRISE_ID", "ANNEE_ACCIDENT"])
@@ -124,26 +157,58 @@ class Store:
         df["score_risque"] = self._meso["modele"].predict_proba(X)[:, 1]
 
         self._meso_X = X.reset_index(drop=True)
-        self._meso_scores = (df.reset_index(drop=True)
-                             .sort_values("score_risque", ascending=False)
+        df = df.reset_index(drop=True)
+        df["_ligne_X"] = np.arange(len(df))
+        self._meso_scores = (df.sort_values("score_risque", ascending=False)
                              .reset_index(drop=True))
+        self._meso_scores["rang"] = np.arange(1, len(self._meso_scores) + 1)
 
-    def entreprises(self, top_pct: float | None = None, limit: int | None = None,
-                    secteur_effectif: str | None = None, statut: str | None = None) -> dict:
+    _MESO_TRI = {
+        "score_risque": "score_risque", "rang": "rang", "entreprise_id": "ENTREPRISE_ID",
+        "classe_effectif": "CLASSE_EFFECTIF", "classe_masse_salariale": "CLASSE_MASSE_SALARIALE",
+        "statut": "STATUT_ENTREPRISE", "accidents_annee": "accidents_annee",
+        "accidents_avant": "accidents_avant", "deces_avant": "deces_avant",
+    }
+
+    def _selection_meso(self, top_pct: float | None, limit: int | None,
+                        secteur_effectif: str | None, statut: str | None,
+                        masse_salariale: str | None = None, recherche: str | None = None) -> pd.DataFrame:
         d = self._meso_scores
+        if "rang" not in d.columns:
+            d = d.assign(rang=np.arange(1, len(d) + 1))
         if secteur_effectif:
             d = d[d["CLASSE_EFFECTIF"] == secteur_effectif]
         if statut:
             d = d[d["STATUT_ENTREPRISE"] == statut]
+        if masse_salariale:
+            d = d[d["CLASSE_MASSE_SALARIALE"] == masse_salariale]
         total = len(self._meso_scores)
         if top_pct is not None:
             n = max(1, int(total * top_pct / 100))
         else:
             n = limit or 50
-        lignes = d.head(n)[["ENTREPRISE_ID", "CLASSE_EFFECTIF", "CLASSE_MASSE_SALARIALE",
-                            "STATUT_ENTREPRISE", "accidents_annee", "accidents_avant",
-                            "deces_avant", "score_risque"]]
-        return {
+        d = d.head(n)
+        if recherche:
+            d = d[d["ENTREPRISE_ID"].astype(str).str.contains(recherche.strip(), case=False, regex=False)]
+        return d
+
+    def entreprises(self, top_pct: float | None = None, limit: int | None = None,
+                    secteur_effectif: str | None = None, statut: str | None = None,
+                    masse_salariale: str | None = None, recherche: str | None = None,
+                    tri: str | None = None, ordre: str = "desc",
+                    page: int | None = None, taille: int = 50) -> dict:
+        d = self._selection_meso(top_pct, limit, secteur_effectif, statut, masse_salariale, recherche)
+        total = len(self._meso_scores)
+        nb_resultats = len(d)
+        if tri in self._MESO_TRI:
+            d = d.sort_values(self._MESO_TRI[tri], ascending=(ordre == "asc"), kind="mergesort")
+        if page is not None:
+            debut = (page - 1) * taille
+            d = d.iloc[debut:debut + taille]
+        lignes = d[["ENTREPRISE_ID", "CLASSE_EFFECTIF", "CLASSE_MASSE_SALARIALE",
+                    "STATUT_ENTREPRISE", "accidents_annee", "accidents_avant",
+                    "deces_avant", "score_risque", "rang"]]
+        reponse = {
             "total_entreprises": total,
             "nb_affichees": len(lignes),
             "entreprises": [
@@ -154,9 +219,37 @@ class Store:
                  "accidents_annee": int(r.accidents_annee),
                  "accidents_avant": int(r.accidents_avant),
                  "deces_avant": int(r.deces_avant),
-                 "score_risque": round(float(r.score_risque), 4)}
+                 "score_risque": round(float(r.score_risque), 4),
+                 "rang": int(r.rang)}
                 for r in lignes.itertuples()
             ],
+            "nb_resultats": nb_resultats,
+        }
+        if page is not None:
+            reponse.update(page=page, taille=taille, nb_pages=max(1, -(-nb_resultats // taille)))
+        return reponse
+
+    def entreprises_filtres(self) -> dict:
+        d = self._meso_scores
+        def valeurs(col: str) -> list[str]:
+            return sorted(str(v) for v in d[col].dropna().unique()) if col in d else []
+        return {
+            "classe_effectif": valeurs("CLASSE_EFFECTIF"),
+            "classe_masse_salariale": valeurs("CLASSE_MASSE_SALARIALE"),
+            "statut": valeurs("STATUT_ENTREPRISE"),
+        }
+
+    def etat(self) -> dict:
+        return {
+            "macro": {
+                "series": len(self._macro),
+                "source": self._macro_source,
+                "reel_2026_disponible": any(len(s) for s in self._obs2026.values()),
+            },
+            "meso": {"disponible": len(self._meso_scores) > 0, "entreprises": len(self._meso_scores)},
+            "micro": {"disponible": self._micro is not None,
+                      "seuil": float(self._micro["seuil"]) if self._micro else None},
+            "qualite": {"disponible": self._qualite is not None},
         }
 
     def entreprise(self, entreprise_id: str) -> dict:
@@ -168,7 +261,7 @@ class Store:
         r = d.loc[i]
         import shap
         explainer = shap.TreeExplainer(self._meso["modele"])
-        row = self._meso_X.iloc[[i]]
+        row = self._meso_X.iloc[[int(r["_ligne_X"])]]
         vals = explainer.shap_values(row)
         contribs = sorted(zip(self._meso["colonnes"], vals[0]), key=lambda t: abs(t[1]), reverse=True)[:8]
         return {
@@ -180,14 +273,18 @@ class Store:
             "accidents_annee": int(r["accidents_annee"]),
             "accidents_avant": int(r["accidents_avant"]),
             "deces_avant": int(r["deces_avant"]),
+            "rang": int(r["rang"]),
+            "total_entreprises": len(d),
             "facteurs_shap": [{"variable": v, "impact": round(float(x), 4)} for v, x in contribs],
         }
 
-    def entreprises_csv(self, top_pct: float = 5.0) -> str:
-        n = max(1, int(len(self._meso_scores) * top_pct / 100))
+    def entreprises_csv(self, top_pct: float = 5.0, secteur_effectif: str | None = None,
+                        statut: str | None = None, masse_salariale: str | None = None,
+                        recherche: str | None = None) -> str:
+        d = self._selection_meso(top_pct, None, secteur_effectif, statut, masse_salariale, recherche)
         cols = ["ENTREPRISE_ID", "CLASSE_EFFECTIF", "CLASSE_MASSE_SALARIALE", "STATUT_ENTREPRISE",
                 "accidents_annee", "accidents_avant", "deces_avant", "score_risque"]
-        return self._meso_scores.head(n)[cols].to_csv(index=False)
+        return d[cols].to_csv(index=False)
 
     # --------------------------------------------------------------------- micro
     def _charger_micro(self) -> None:

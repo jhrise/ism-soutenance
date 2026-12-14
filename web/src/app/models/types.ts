@@ -23,18 +23,42 @@ export interface Entreprise {
   accidents_avant: number;
   deces_avant: number;
   score_risque: number;
+  rang?: number;
 }
 
 export interface EntreprisesResp {
   total_entreprises: number;
   nb_affichees: number;
   entreprises: Entreprise[];
+  nb_resultats?: number;
+  page?: number;
+  taille?: number;
+  nb_pages?: number;
+}
+
+export interface EntreprisesQuery {
+  top: number;
+  page: number;
+  taille: number;
+  q?: string;
+  tri?: string;
+  ordre?: 'asc' | 'desc';
+  classe_effectif?: string;
+  classe_masse_salariale?: string;
+  statut?: string;
+}
+
+export interface FiltresEntreprises {
+  classe_effectif: string[];
+  classe_masse_salariale: string[];
+  statut: string[];
 }
 
 export interface FacteurShap { variable: string; impact: number; }
 export interface FicheEntreprise extends Omit<Entreprise, 'classe_masse_salariale'> {
   classe_masse_salariale: string;
   facteurs_shap: FacteurShap[];
+  total_entreprises?: number;
 }
 
 export interface ProfilAssure {
@@ -62,4 +86,15 @@ export interface Qualite {
   extraction_complete: boolean;
   taux_accident_pct: number;
   remplissage_sinistres: { colonne: string; rempli_pct: number; }[];
+}
+
+export interface Sante {
+  statut: string;
+  version?: string;
+  donnees?: {
+    macro: { series: number; source: 'donnees' | 'modeles' | null; reel_2026_disponible: boolean };
+    meso: { disponible: boolean; entreprises: number };
+    micro: { disponible: boolean; seuil: number | null };
+    qualite: { disponible: boolean };
+  };
 }

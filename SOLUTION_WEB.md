@@ -14,15 +14,16 @@ api/
 ├── schemas.py         # entrées/sorties Pydantic
 └── routes/            # un fichier par niveau
     ├── macro.py        # /api/series, /api/prevision/{serie}
-    ├── meso.py         # /api/entreprises, /api/entreprises/{id}, /api/entreprises/export
+    ├── meso.py         # /api/entreprises, /api/entreprises/filtres, /api/entreprises/{id}, /api/entreprises/export
     ├── micro.py        # /api/assures/modalites, /api/assures/score, /api/assures/score-fichier
     └── qualite.py      # /api/qualite
 web/
 └── src/app/
+    ├── core/                # intercepteur HTTP, journal des échanges, erreurs traduites, notifications, état du service
     ├── services/api.ts      # appels HTTP vers l'API
     ├── models/types.ts      # types partagés
-    ├── ui/forecast-chart.ts # graphique SVG (sans dépendance)
-    └── pages/               # observatoire (Macro), entreprises (Méso), assure (Micro), qualite
+    ├── ui/                  # graphiques SVG (sans dépendance), états chargement/vide/erreur, fiche entreprise
+    └── pages/               # pilotage, observatoire (Macro), entreprises (Méso), assure (Micro), systeme, qualite (non routée)
 ```
 
 ## Prérequis
@@ -79,14 +80,16 @@ Deux services :
 
 Arrêter : `docker compose down`.
 
-## Les 4 écrans
+## Les écrans
 
-| Écran | Niveau | Contenu |
+| Écran (route) | Niveau | Contenu |
 |---|---|---|
-| **Observatoire** | Macro | choix de la série (national + 7 secteurs), courbe historique + prévision 2026 avec intervalle 95 % et réel observé, KPIs |
-| **Entreprises** | Méso | classement par score, curseur 1–10 %, fiche entreprise avec facteurs SHAP, export CSV |
-| **Assuré** | Micro | formulaire (listes déroulantes issues du modèle), score + jauge au seuil 0,56 + recommandations |
-| **Qualité** | - | volumes par table, complétude de l'extraction, taux de remplissage des champs |
+| **Vue d'ensemble** (`/pilotage`) | - | KPI 2026, courbe nationale, points d'attention calculés, évolution et volumes par secteur, leviers d'action |
+| **Prévisions** (`/previsions`) | Macro | série (national + 7 secteurs), horizon 12/18/24 mois, courbe avec intervalle 95 % et infobulles, vue tableau, export CSV |
+| **Entreprises** (`/entreprises`) | Méso | tableau paginé côté serveur : recherche, filtres, tri, colonnes, sélection, export CSV ; fiche entreprise avec facteurs SHAP |
+| **Risque assuré** (`/assures`) | Micro | formulaire, score + jauge au seuil 0,56 + recommandations ; scoring par fichier CSV |
+| **État du service** (`/systeme`) | - | disponibilité des modules et journal des échanges de la session |
+| **Qualité** | - | écran conservé dans le code mais non routé (route API désactivée) |
 
 ## Points d'accès de l'API
 
@@ -94,9 +97,11 @@ Arrêter : `docker compose down`.
 |---|---|---|
 | `GET /api/series` | - | séries disponibles (national + secteurs) |
 | `GET /api/prevision/{serie}?mois=12` | série, horizon | historique, prévision mensuelle, intervalle 95 %, réel 2026 observé |
-| `GET /api/entreprises?top=1` | part du portefeuille (%) | entreprises classées par score |
-| `GET /api/entreprises/{id}` | identifiant | score, historique, contributions SHAP |
-| `GET /api/entreprises/export?top=5` | part du portefeuille | fichier CSV |
+| `GET /api/sante` | - | statut, version, état des données chargées par module |
+| `GET /api/entreprises?top=1` | part du portefeuille (%) ; facultatifs : `classe_effectif`, `classe_masse_salariale`, `statut`, `q`, `tri`, `ordre`, `page`, `taille` | entreprises classées par score (pagination si `page` est fourni) |
+| `GET /api/entreprises/filtres` | - | valeurs possibles des filtres |
+| `GET /api/entreprises/{id}` | identifiant | score, rang, historique, contributions SHAP |
+| `GET /api/entreprises/export?top=5` | part du portefeuille + mêmes filtres que la liste | fichier CSV |
 | `GET /api/assures/modalites` | - | modalités valides par champ (pour le formulaire) |
 | `POST /api/assures/score` | profil (JSON) | score, décision au seuil 0,56, recommandations |
 | `POST /api/assures/score-fichier` | fichier CSV | CSV enrichi des scores |
